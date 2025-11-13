@@ -1,16 +1,17 @@
 // StockTracker Pro - Main JavaScript File
 
+// Initialize Supabase
+const supabaseUrl = 'https://nnocoriyfyvwdofbjspj.supabase.co'
+const supabaseKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5ub2Nvcml5Znl2d2RvZmJqc3BqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjI5Nzk1MzksImV4cCI6MjA3ODU1NTUzOX0.3Kj5lNQLW0fFPIagw9NeJyQ3GCJekZQCDoWLYMnxd7M'
+const supabase = supabase.createClient(supabaseUrl, supabaseKey)
+
 // Global state management
 const AppState = {
     currentUser: null,
     inventory: [],
     categories: ['Electronics', 'Food & Beverage', 'Health & Beauty', 'Office Supplies', 'Tools & Hardware', 'Clothing', 'Other'],
     alerts: [],
-    users: [
-        { id: 1, name: 'Sarah Chen', email: 'sarah@chenspharmacy.com', business: "Chen's Pharmacy", plan: 'pro', active: true, signupDate: '2024-01-15' },
-        { id: 2, name: 'Maria Rodriguez', email: 'maria@bellascafe.com', business: "Bella's Cafe", plan: 'free', active: true, signupDate: '2024-02-20' },
-        { id: 3, name: 'David Thompson', email: 'david@thompsonhardware.com', business: "Thompson's Hardware", plan: 'pro', active: true, signupDate: '2024-03-10' }
-    ],
+    users: [],
     isAdmin: false
 };
 
@@ -209,13 +210,37 @@ function initializeTestimonialSlider() {
     }
 }
 
+async function checkUser() {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) {
+        window.location.href = 'login.html';
+    }
+}
+
 // Dashboard functionality
-function initializeDashboard() {
-    AppState.inventory = [...sampleInventory];
+async function initializeDashboard() {
+    await checkUser();
+    await fetchInventory();
     updateDashboardStats();
     renderInventoryGrid();
     initializeDashboardEventListeners();
     checkAlerts();
+}
+
+async function fetchInventory() {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) return;
+
+    const { data, error } = await supabase
+        .from('inventory')
+        .select('*')
+        .eq('user_id', user.id);
+
+    if (error) {
+        console.error('Error fetching inventory:', error);
+    } else {
+        AppState.inventory = data;
+    }
 }
 
 function updateDashboardStats() {
@@ -394,41 +419,49 @@ function closeModals() {
 }
 
 // Item management functions
-function addItem() {
+async function addItem() {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) return;
+
     const form = document.getElementById('add-item-form');
     if (!form) return;
     
     const formData = new FormData(form);
     const newItem = {
-        id: Date.now(),
         name: formData.get('name'),
         category: formData.get('category'),
         quantity: parseInt(formData.get('quantity')),
-        minStock: parseInt(formData.get('minStock')),
-        expiryDate: formData.get('expiryDate') || null
+        min_stock: parseInt(formData.get('minStock')),
+        expiry_date: formData.get('expiryDate') || null,
+        user_id: user.id
     };
-    
+
     // Determine status
-    if (newItem.quantity <= newItem.minStock * 0.5) {
+    if (newItem.quantity <= newItem.min_stock * 0.5) {
         newItem.status = 'critical';
-    } else if (newItem.quantity <= newItem.minStock) {
+    } else if (newItem.quantity <= newItem.min_stock) {
         newItem.status = 'low';
-    } else if (newItem.expiryDate && isExpiringSoon(newItem.expiryDate)) {
+    } else if (newItem.expiry_date && isExpiringSoon(newItem.expiry_date)) {
         newItem.status = 'expiring';
     } else {
         newItem.status = 'good';
     }
-    
-    AppState.inventory.push(newItem);
-    updateDashboardStats();
-    renderInventoryGrid();
-    closeModals();
-    
-    // Reset form
-    form.reset();
-    
-    // Show success message
-    showNotification('Item added successfully!', 'success');
+
+    const { data, error } = await supabase
+        .from('inventory')
+        .insert([newItem])
+        .select();
+
+    if (error) {
+        showNotification('Error adding item: ' + error.message, 'error');
+    } else {
+        await fetchInventory();
+        updateDashboardStats();
+        renderInventoryGrid();
+        closeModals();
+        form.reset();
+        showNotification('Item added successfully!', 'success');
+    }
 }
 
 function editItem(id) {
@@ -439,33 +472,50 @@ function editItem(id) {
     alert(`Edit functionality would open a modal for: ${item.name}\n\nIn a full implementation, this would open an edit form with pre-filled values.`);
 }
 
-function adjustQuantity(id, change) {
+async function adjustQuantity(id, change) {
     const item = AppState.inventory.find(i => i.id === id);
     if (!item) return;
-    
-    item.quantity = Math.max(0, item.quantity + change);
-    
-    // Update status
-    if (item.quantity <= item.minStock * 0.5) {
-        item.status = 'critical';
-    } else if (item.quantity <= item.minStock) {
-        item.status = 'low';
-    } else if (item.expiryDate && isExpiringSoon(item.expiryDate)) {
-        item.status = 'expiring';
-    } else {
-        item.status = 'good';
-    }
-    
-    updateDashboardStats();
-    renderInventoryGrid();
-}
 
-function deleteItem(id) {
-    if (confirm('Are you sure you want to delete this item?')) {
-        AppState.inventory = AppState.inventory.filter(i => i.id !== id);
+    const newQuantity = Math.max(0, item.quantity + change);
+    let newStatus = 'good';
+
+    if (newQuantity <= item.min_stock * 0.5) {
+        newStatus = 'critical';
+    } else if (newQuantity <= item.min_stock) {
+        newStatus = 'low';
+    } else if (item.expiry_date && isExpiringSoon(item.expiry_date)) {
+        newStatus = 'expiring';
+    }
+
+    const { data, error } = await supabase
+        .from('inventory')
+        .update({ quantity: newQuantity, status: newStatus })
+        .eq('id', id);
+
+    if (error) {
+        showNotification('Error updating quantity: ' + error.message, 'error');
+    } else {
+        await fetchInventory();
         updateDashboardStats();
         renderInventoryGrid();
-        showNotification('Item deleted successfully!', 'success');
+    }
+}
+
+async function deleteItem(id) {
+    if (confirm('Are you sure you want to delete this item?')) {
+        const { error } = await supabase
+            .from('inventory')
+            .delete()
+            .eq('id', id);
+
+        if (error) {
+            showNotification('Error deleting item: ' + error.message, 'error');
+        } else {
+            await fetchInventory();
+            updateDashboardStats();
+            renderInventoryGrid();
+            showNotification('Item deleted successfully!', 'success');
+        }
     }
 }
 
@@ -588,32 +638,45 @@ function showNotification(message, type = 'info') {
     }, 5000);
 }
 
+async function checkAdmin() {
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user || user.email !== 'mhammed.t.ben.2001@gmail.com') {
+        window.location.href = 'login.html';
+    }
+}
+
 // Admin dashboard functionality
-function initializeAdminDashboard() {
+async function initializeAdminDashboard() {
+    await checkAdmin();
     renderUserTable();
     updateAdminStats();
     initializeAdminEventListeners();
 }
 
-function renderUserTable() {
+async function renderUserTable() {
+    const { data: users, error } = await supabase
+        .from('profiles')
+        .select('*');
+
+    if (error) {
+        console.error('Error fetching users:', error);
+        return;
+    }
+
     const tableBody = document.getElementById('users-table-body');
     if (!tableBody) return;
     
-    tableBody.innerHTML = AppState.users.map(user => `
+    tableBody.innerHTML = users.map(user => `
         <tr class="hover:bg-gray-50">
             <td class="px-6 py-4 whitespace-nowrap">
                 <div class="flex items-center">
-                    <div class="h-10 w-10 flex-shrink-0">
-                        <img class="h-10 w-10 rounded-full" src="resources/user-avatar-${user.id % 3 + 1}.jpg" alt="${user.name}">
-                    </div>
                     <div class="ml-4">
-                        <div class="text-sm font-medium text-gray-900">${user.name}</div>
-                        <div class="text-sm text-gray-500">${user.email}</div>
+                        <div class="text-sm font-medium text-gray-900">${user.first_name} ${user.last_name}</div>
                     </div>
                 </div>
             </td>
             <td class="px-6 py-4 whitespace-nowrap">
-                <div class="text-sm text-gray-900">${user.business}</div>
+                <div class="text-sm text-gray-900">${user.business_name}</div>
             </td>
             <td class="px-6 py-4 whitespace-nowrap">
                 <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${user.plan === 'pro' ? 'bg-emerald-100 text-emerald-800' : 'bg-gray-100 text-gray-800'}">
@@ -621,7 +684,7 @@ function renderUserTable() {
                 </span>
             </td>
             <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                ${formatDate(user.signupDate)}
+                ${new Date(user.created_at).toLocaleDateString()}
             </td>
             <td class="px-6 py-4 whitespace-nowrap">
                 <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${user.active ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}">
@@ -640,10 +703,19 @@ function renderUserTable() {
     `).join('');
 }
 
-function updateAdminStats() {
-    const totalUsers = AppState.users.length;
-    const activeUsers = AppState.users.filter(u => u.active).length;
-    const proUsers = AppState.users.filter(u => u.plan === 'pro').length;
+async function updateAdminStats() {
+    const { data: users, error } = await supabase
+        .from('profiles')
+        .select('active, plan');
+
+    if (error) {
+        console.error('Error fetching user stats:', error);
+        return;
+    }
+
+    const totalUsers = users.length;
+    const activeUsers = users.filter(u => u.active).length;
+    const proUsers = users.filter(u => u.plan === 'pro').length;
     
     const totalUsersEl = document.getElementById('total-users');
     const activeUsersEl = document.getElementById('active-users');
@@ -682,7 +754,14 @@ function deleteUser(id) {
 }
 
 // Authentication page functionality
-function initializeAuthPage() {
+async function initializeAuthPage() {
+    const { data: { session } } = await supabase.auth.getSession();
+
+    if (session) {
+        window.location.href = 'dashboard.html';
+        return;
+    }
+
     const loginForm = document.getElementById('login-form');
     const signupForm = document.getElementById('signup-form');
     const showSignupBtn = document.getElementById('show-signup');
@@ -721,53 +800,61 @@ function showLoginForm() {
     if (signupForm) signupForm.classList.add('hidden');
 }
 
-function handleLogin(e) {
+async function handleLogin(e) {
     e.preventDefault();
     const formData = new FormData(e.target);
     const email = formData.get('email');
     const password = formData.get('password');
-    
-    // Demo login logic
-    if (email === 'admin@stocktracker.com' && password === 'admin123') {
-        AppState.isAdmin = true;
-        window.location.href = 'admin.html';
-    } else if (email && password) {
-        AppState.currentUser = { email, name: 'Demo User' };
-        window.location.href = 'dashboard.html';
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+        email: email,
+        password: password,
+    });
+
+    if (error) {
+        showNotification(error.message, 'error');
     } else {
-        showNotification('Invalid credentials', 'error');
+        const user = data.user;
+        if (user.email === 'mhammed.t.ben.2001@gmail.com') {
+            window.location.href = 'admin.html';
+        } else {
+            window.location.href = 'dashboard.html';
+        }
     }
 }
 
-function handleSignup(e) {
+async function handleSignup(e) {
     e.preventDefault();
     const formData = new FormData(e.target);
-    const name = formData.get('name');
-    const email = formData.get('email');
+    const firstName = formData.get('firstName');
+    const lastName = formData.get('lastName');
     const business = formData.get('business');
+    const email = formData.get('email');
     const password = formData.get('password');
+    const confirmPassword = formData.get('confirmPassword');
+
+    if (password !== confirmPassword) {
+        showNotification('Passwords do not match', 'error');
+        return;
+    }
     
-    if (name && email && business && password) {
-        // Add user to demo data
-        const newUser = {
-            id: Date.now(),
-            name,
-            email,
-            business,
-            plan: 'free',
-            active: true,
-            signupDate: new Date().toISOString().split('T')[0]
-        };
-        
-        AppState.users.push(newUser);
-        AppState.currentUser = { email, name };
-        
-        showNotification('Account created successfully!', 'success');
-        setTimeout(() => {
-            window.location.href = 'dashboard.html';
-        }, 1500);
+    const { data, error } = await supabase.auth.signUp({
+        email: email,
+        password: password,
+        options: {
+            data: {
+                first_name: firstName,
+                last_name: lastName,
+                business_name: business
+            }
+        }
+    });
+
+    if (error) {
+        showNotification(error.message, 'error');
     } else {
-        showNotification('Please fill in all fields', 'error');
+        showNotification('Signup successful! Please check your email for a confirmation link.', 'success');
+        e.target.reset();
     }
 }
 
